@@ -437,38 +437,43 @@ function RepositoryFilePreviewContent({
     if (!target || !canEdit || isDeleting) return
     setIsDeleting(true)
 
-    const response = await fetch("/api/repository-file", {
-      body: JSON.stringify({
-        branch,
-        message: `Delete ${target.path}`,
-        owner,
-        path: target.path,
-        repo,
-        sha: currentSha,
-      }),
-      headers: {
-        "Content-Type": "application/json",
-      },
-      method: "DELETE",
-    })
-
-    const data = (await response.json()) as { error?: string }
-
-    if (!response.ok) {
+    try {
+      const response = await fetch("/api/repository-file", {
+        body: JSON.stringify({
+          branch,
+          message: `Delete ${target.path}`,
+          owner,
+          path: target.path,
+          repo,
+          sha: currentSha,
+        }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        method: "DELETE",
+      })
+      const data = (await response.json()) as { error?: string }
+      if (!response.ok) {
+        toast.error(
+          data.error === "conflict"
+            ? "The file changed in Adrian. Reload the file before deleting it."
+            : data.error === "forbidden"
+              ? "You do not have permission to delete this file."
+              : data.error === "unsupported_branch"
+                ? "Files can only be deleted from the default branch."
+                : "Could not delete file."
+        )
+        return
+      }
+      toast.success("File deleted")
+      setIsDeleteDialogOpen(false)
+      router.push(`/${owner}/${repo}?branch=${encodeURIComponent(branch)}`)
+      router.refresh()
+    } catch {
+      toast.error("Could not confirm deletion. Reload the repository to check.")
+    } finally {
       setIsDeleting(false)
-      toast.error(
-        data.error === "forbidden"
-          ? "You do not have permission to delete this file."
-          : "Could not delete file."
-      )
-      return
     }
-
-    toast.success("File deleted")
-    setIsDeleteDialogOpen(false)
-    setIsDeleting(false)
-    router.push(`/${owner}/${repo}?branch=${encodeURIComponent(branch)}`)
-    router.refresh()
   }
 
   return (

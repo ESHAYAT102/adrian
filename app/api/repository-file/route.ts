@@ -86,7 +86,7 @@ export async function DELETE(request: Request) {
     }
   )
 
-  if (!result.commit) {
+  if (!("commit" in result)) {
     return NextResponse.json(
       { error: result.error ?? "request_failed" },
       { status: result.status }

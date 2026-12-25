@@ -6,6 +6,7 @@ import { isAdminUser as isAdminUserPure } from "@/lib/admin"
 import { ensureLocalUserFromSession, getLocalUserByUsername, updateLocalUserProfile } from "@/lib/local-users"
 import { addNotification, getUserNotifications, markNotificationAsRead, removeNotification } from "@/lib/local-notifications"
 import {
+  deleteLocalRepositoryFile,
   createLocalRepository,
   deleteLocalRepository,
   forkLocalRepository,
@@ -491,8 +492,9 @@ export async function updateGitHubRepositoryFile(user: SessionUser, owner: strin
   return { commit: { sha: Date.now().toString(16) }, content: await getGitHubRepositoryContents(owner, repo, input.path, user, input.branch) }
 }
 
-export async function deleteGitHubRepositoryFile(_user: SessionUser, _owner: string, _repo: string, _input: GitHubRepositoryFileDeleteInput): Promise<FileUpdateResult> {
-  return { commit: { sha: Date.now().toString(16) } }
+export async function deleteGitHubRepositoryFile(user: SessionUser, owner: string, repo: string, input: GitHubRepositoryFileDeleteInput) {
+  if (!canManageLocalRepository(user, owner)) return { error: "forbidden", status: 403 } as const
+  return deleteLocalRepositoryFile(owner, repo, input)
 }
 
 export async function getGitHubRepositoryBranches(owner: string, repo: string, _user?: SessionUser | null) {
