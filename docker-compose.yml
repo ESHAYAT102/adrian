@@ -5,7 +5,8 @@ services:
     environment:
       NEXT_PUBLIC_SITE_URL: http://localhost:8390
       ADRIAN_DATA_DIR: /data
-      ADRIAN_SESSION_SECRET: adrian-local-docker-secret-change-me
+      # Optional. Without it, Adrian generates one and keeps it in /data.
+      ADRIAN_SESSION_SECRET: ${ADRIAN_SESSION_SECRET:-}
     ports:
       - "8390:8390"
     volumes:

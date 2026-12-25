@@ -53,10 +53,16 @@ Password: # Put that account's password here, no keys
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ADRIAN_DATA_DIR` | `/data` in Docker, `.adrian-data` locally | Where repos, worktrees, users, and metadata live |
-| `ADRIAN_SESSION_SECRET` | `adrian-local-docker-secret-change-me` in Docker | Cookie encryption secret; change this for real deployments |
+| `ADRIAN_SESSION_SECRET` | generated on first start | Cookie encryption secret. See below |
 | `ADRIAN_COOKIE_SECURE` | unset | Set to `true` only when serving Adrian over HTTPS |
 | `NEXT_PUBLIC_SITE_URL` | `http://localhost:8390` | Public URL used by metadata |
 | `PORT` | `8390` | Web server port |
+
+### Session secret
+
+Without `ADRIAN_SESSION_SECRET`, Adrian generates a secret on first start and keeps it in `session-secret` in the data directory, readable only by the server's user. To set your own, use the output of `openssl rand -hex 32`. Anyone who knows the secret can sign in as any user, so keep it, and backups of the data directory, private. Changing it signs everyone out.
+
+Earlier versions shipped a published default secret. It is now ignored. If your server used it, update and restart: everyone has to sign in again. If others could reach the server, also check its accounts and repositories for changes you did not make.
 
 ## Local development
 
