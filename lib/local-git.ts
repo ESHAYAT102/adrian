@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer"
 import { execFileSync } from "node:child_process"
 import {
   existsSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, extname, join, normalize } from "node:path"
+import { basename, extname, join, normalize } from "node:path"
 
 export type LocalRepositoryMetadata = {
   archived?: boolean
@@ -66,9 +67,10 @@ const DEFAULT_BRANCH = "main"
 const GIT_AUTHOR = "Adrian"
 const GIT_EMAIL = "adrian@selfhost.local"
 
-function runGit(args: string[], cwd?: string, env?: Record<string, string>) {
+function gitOutput(args: string[], cwd?: string, env?: Record<string, string>, input?: string) {
   return execFileSync("git", args, {
     cwd,
+    input,
     encoding: "utf8",
     env: {
       ...process.env,
@@ -78,7 +80,17 @@ function runGit(args: string[], cwd?: string, env?: Record<string, string>) {
       GIT_COMMITTER_NAME: GIT_AUTHOR,
       ...env,
     },
-  }).trim()
+  })
+}
+
+function runGit(args: string[], cwd?: string, env?: Record<string, string>) {
+  return gitOutput(args, cwd, env).trim()
+}
+
+// Other content cannot survive being shown and saved as text.
+function isTextBlob(cwd: string, sha: string) {
+  const blob = execFileSync("git", ["cat-file", "blob", sha], { cwd, maxBuffer: Infinity })
+  return isUtf8(blob) && !blob.includes(0)
 }
 
 function refExists(cwd: string, ref: string) {
@@ -446,28 +458,50 @@ export function syncLocalRepositoryWorkTree(owner: string, name: string) {
   const remoteBranch = `origin/${repo.defaultBranch}`
   if (!refExists(repo.workTreePath, remoteBranch)) return
 
-  runGit(["checkout", "-B", repo.defaultBranch, remoteBranch], repo.workTreePath)
+  // The work tree only mirrors the branch. Without -f, files left by an
+  // interrupted sync would make every later sync fail.
+  runGit(["checkout", "-f", "-B", repo.defaultBranch, remoteBranch], repo.workTreePath)
   runGit(["reset", "--hard", remoteBranch], repo.workTreePath)
   runGit(["update-server-info"], repo.barePath)
   updateRepoMetadata(owner, name, (item) => ({ ...item, updatedAt: new Date().toISOString() }))
 }
 
-export function writeRepositoryFile({ content, message, name, owner, path }: { content: string; message?: string; name: string; owner: string; path: string }) {
-  const repo = getLocalRepository(owner, name)
-  if (!repo) throw new Error("Repository not found")
-  const safePath = path.split("/").filter(Boolean)
-  if (safePath.length === 0 || safePath.some((part) => part === "..")) throw new Error("Invalid file path")
-  const absolutePath = join(repo.workTreePath, ...safePath)
-  mkdirSync(dirname(absolutePath), { recursive: true })
-  writeFileSync(absolutePath, content)
-  commitRepositoryChanges(owner, name, message || `Update ${safePath.join("/")}`)
+type FileWrite = { branch?: string; content: string; message?: string; path: string; sha?: string }
+type FileDelete = { branch?: string; message: string; path: string; sha: string }
+
+export function writeRepositoryFile({ owner, name, ...input }: FileWrite & { owner: string; name: string }) {
+  return changeRepositoryFile(owner, name, { ...input, action: "write" })
 }
 
-export function deleteLocalRepositoryFile(
+export function deleteLocalRepositoryFile(owner: string, name: string, input: FileDelete) {
+  return changeRepositoryFile(owner, name, { ...input, action: "delete" })
+}
+
+function trySyncWorkTree(owner: string, name: string) {
+  try {
+    syncLocalRepositoryWorkTree(owner, name)
+    return true
+  } catch (error) {
+    console.error("Work tree sync failed", error)
+    return false
+  }
+}
+
+function changeRepositoryFile(
   owner: string,
   name: string,
-  input: { branch?: string; message: string; path: string; sha: string }
+  input: (FileWrite & { action: "write" }) | (FileDelete & { action: "delete" })
 ) {
+  const invalid = { error: "validation_failed", status: 422 } as const
+  const conflict = { error: "conflict", status: 409 } as const
+  const valid = (value: unknown): value is string => typeof value === "string" && !value.includes("\0")
+  if (!valid(owner) || !valid(name) || !valid(input.path) ||
+      (input.branch !== undefined && !valid(input.branch)) ||
+      (input.sha !== undefined && (!valid(input.sha) || !input.sha)) ||
+      (input.message !== undefined && (!valid(input.message) || !input.message.trim())) ||
+      (input.action === "write" ? !valid(input.content) : !input.sha || !input.message)) {
+    return invalid
+  }
   const repo = getLocalRepository(owner, name)
   if (!repo) return { error: "not_found", status: 404 } as const
   const branch = input.branch ?? repo.defaultBranch
@@ -476,36 +510,73 @@ export function deleteLocalRepositoryFile(
   }
   const parts = input.path.split("/")
   if (parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) {
-    return { error: "validation_failed", status: 422 } as const
+    return invalid
+  }
+  // File systems refuse longer names, which would stop the work tree updating.
+  if (input.action === "write" && !input.sha && parts.some((part) => Buffer.byteLength(part) > 255)) {
+    return invalid
   }
 
   const ref = `refs/heads/${branch}`
   const cwd = repo.barePath
-  if (!refExists(cwd, ref)) return { error: "not_found", status: 404 } as const
+  const parent = refExists(cwd, ref) ? runGit(["rev-parse", ref], cwd) : ""
+  const lookup = (path: string) => parent
+    ? runGit(["--literal-pathspecs", "ls-tree", "-z", parent, "--", path], cwd).split("\t")[0].split(" ")
+    : []
+  const [mode, type, sha] = lookup(input.path)
+  const missing = input.action === "delete" && type !== "blob"
+  // No SHA means create only. Never replace a directory or traverse a symlink.
+  if (missing || sha !== input.sha) {
+    // Pages read the work tree, so catch it up in case an earlier sync failed.
+    trySyncWorkTree(owner, name)
+    return missing ? ({ error: "not_found", status: 404 } as const) : conflict
+  }
+  if (input.action === "write") {
+    if (mode && mode !== "100644" && mode !== "100755") return invalid
+    if (mode && !isTextBlob(cwd, sha)) return { error: "not_text", status: 422 } as const
+    if (!mode && parent) {
+      for (let i = 1; i < parts.length; i++) {
+        const [, ancestor] = lookup(parts.slice(0, i).join("/"))
+        if (!ancestor) break
+        if (ancestor !== "tree") return conflict
+      }
+    }
+  }
 
-  const parent = runGit(["rev-parse", ref], cwd)
-  const entry = runGit(["--literal-pathspecs", "ls-tree", parent, "--", input.path], cwd)
-  const [, type, sha] = entry.split("\t")[0].split(" ")
-  if (type !== "blob") return { error: "not_found", status: 404 } as const
-  if (sha !== input.sha) return { error: "conflict", status: 409 } as const
-
-  const directory = mkdtempSync(join(tmpdir(), "adrian-delete-"))
+  const directory = mkdtempSync(join(tmpdir(), "adrian-file-"))
   try {
     const env = { GIT_INDEX_FILE: join(directory, "index"), GIT_WORK_TREE: directory }
-    runGit(["read-tree", parent], cwd, env)
-    runGit(["update-index", "--force-remove", "--", input.path], cwd, env)
+    runGit(["read-tree", parent || "--empty"], cwd, env)
+    let content: { sha: string } | undefined
+    if (input.action === "write") {
+      const blob = gitOutput(["hash-object", "-w", "--stdin"], cwd, env, input.content).trim()
+      try {
+        runGit(["update-index", "--add", "--cacheinfo", mode || "100644", blob, input.path], cwd, env)
+      } catch (error) {
+        // Git refuses some names itself, such as "git~1".
+        if (String((error as { stderr?: unknown }).stderr).includes("Invalid path")) return invalid
+        throw error
+      }
+      content = { sha: blob }
+    } else {
+      runGit(["update-index", "--force-remove", "--", input.path], cwd, env)
+    }
     const tree = runGit(["write-tree"], cwd, env)
-    const commit = runGit(["commit-tree", tree, "-p", parent, "-m", input.message], cwd)
+    const message = input.message ?? `Update ${input.path}`
+    const commit = runGit(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", message], cwd)
     try {
+      // An empty expected value requires that the branch still does not exist.
       runGit(["update-ref", ref, commit, parent], cwd)
     } catch (error) {
       if (!refExists(cwd, ref) || runGit(["rev-parse", ref], cwd) !== parent) {
-        return { error: "conflict", status: 409 } as const
+        trySyncWorkTree(owner, name)
+        return conflict
       }
       throw error
     }
-    syncLocalRepositoryWorkTree(owner, name)
-    return { commit: { sha: commit }, status: 200 } as const
+    // The commit is already published, so a failed sync is not a failed change.
+    const syncPending = !trySyncWorkTree(owner, name)
+    return { commit: { sha: commit }, content, status: 200, syncPending } as const
   } finally {
     rmSync(directory, { force: true, recursive: true })
   }
@@ -518,11 +589,13 @@ function getTreeEntries(owner: string, name: string, path = "", branch?: string)
   if (!refExists(repo.workTreePath, ref)) return []
   const treeish = path ? `${ref}:${path}` : ref
   try {
-    return runGit(["ls-tree", treeish], repo.workTreePath)
-      .split("\n")
+    return gitOutput(["ls-tree", "-z", treeish], repo.workTreePath)
+      .split("\0")
       .filter(Boolean)
       .map((line) => {
-        const [meta, fileName] = line.split("\t")
+        const separator = line.indexOf("\t")
+        const meta = line.slice(0, separator)
+        const fileName = line.slice(separator + 1)
         const [mode, type, sha] = meta.split(" ")
         const fullPath = path ? `${path}/${fileName}` : fileName
         const size = type === "blob" ? Number(runGit(["cat-file", "-s", sha], repo.workTreePath)) : 0
@@ -542,7 +615,7 @@ export function getRepositoryFiles(owner: string, name: string, branch?: string)
   if (!repo) return []
   if (!refExists(repo.workTreePath, branch || repo.defaultBranch)) return []
   try {
-    return runGit(["ls-tree", "-r", "--name-only", branch || repo.defaultBranch], repo.workTreePath).split("\n").filter(Boolean)
+    return gitOutput(["ls-tree", "-rz", "--name-only", branch || repo.defaultBranch], repo.workTreePath).split("\0").filter(Boolean)
   } catch {
     return []
   }
@@ -556,7 +629,7 @@ export function getRepositoryFileText(owner: string, name: string, path: string,
   if (!refExists(repo.workTreePath, branch || repo.defaultBranch)) return null
   try {
     const sha = runGit(["rev-parse", `${branch || repo.defaultBranch}:${normalized}`], repo.workTreePath)
-    return { content: runGit(["show", `${branch || repo.defaultBranch}:${normalized}`], repo.workTreePath), name: basename(normalized), path: normalized, sha }
+    return { content: gitOutput(["cat-file", "blob", sha], repo.workTreePath), isText: isTextBlob(repo.workTreePath, sha), name: basename(normalized), path: normalized, sha }
   } catch {
     return null
   }

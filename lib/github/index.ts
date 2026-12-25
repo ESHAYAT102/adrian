@@ -101,7 +101,7 @@ export type GitHubRepositoryFileUpdateInput = {
   content: string
   message: string
   path: string
-  sha: string
+  sha?: string
 }
 
 export type GitHubRepositoryFileDeleteInput = {
@@ -196,7 +196,6 @@ export type ProfileActivityItem = { category: "Commits" | "Discussions" | "Issue
 type SettingsResult = { settings: GitHubViewerSettings; error?: string; status?: number }
 type RepositoryResult = { repository: GitHubRepository | null; error?: string; status?: number }
 type DeleteResult = { ok: boolean; error?: string; status: number }
-type FileUpdateResult = { commit: { sha: string }; content?: GitHubRepositoryContent[]; error?: string; status?: number }
 type ReleaseResult = { release: GitHubRepositoryRelease | null; error?: string; status?: number }
 
 function hashId(value: string) {
@@ -459,7 +458,7 @@ export async function getGitHubRepositoryPageData(owner: string, repo: string, u
       htmlUrl: `/${owner}/${repo}/blob/${file.path}`,
       isImage: isImagePath(file.path),
       isMarkdown: /\.mdx?$/i.test(file.path),
-      isText: isTextPath(file.path),
+      isText: file.isText && isTextPath(file.path),
       isVideo: isVideoPath(file.path),
       name: file.name,
       path: file.path,
@@ -486,10 +485,9 @@ export async function getGitHubRepositoryContents(owner: string, repo: string, p
   })) satisfies GitHubRepositoryContent[]
 }
 
-export async function updateGitHubRepositoryFile(user: SessionUser, owner: string, repo: string, input: GitHubRepositoryFileUpdateInput): Promise<FileUpdateResult> {
-  if (!canManageLocalRepository(user, owner)) throw new Error("Only the repository owner can update files")
-  writeRepositoryFile({ content: input.content, message: input.message, name: repo, owner, path: input.path })
-  return { commit: { sha: Date.now().toString(16) }, content: await getGitHubRepositoryContents(owner, repo, input.path, user, input.branch) }
+export async function updateGitHubRepositoryFile(user: SessionUser, owner: string, repo: string, input: GitHubRepositoryFileUpdateInput) {
+  if (!canManageLocalRepository(user, owner)) return { error: "forbidden", status: 403 } as const
+  return writeRepositoryFile({ ...input, name: repo, owner })
 }
 
 export async function deleteGitHubRepositoryFile(user: SessionUser, owner: string, repo: string, input: GitHubRepositoryFileDeleteInput) {

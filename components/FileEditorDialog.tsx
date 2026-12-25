@@ -205,51 +205,56 @@ export default function FileEditorDialog({
 
     setIsSaving(true)
 
-    const response = await fetch("/api/repository-file", {
-      body: JSON.stringify({
-        branch,
-        content,
-        message: commitMessage.trim(),
-        owner,
-        path,
-        repo,
-        sha: currentSha,
-      }),
-      headers: {
-        "Content-Type": "application/json",
-      },
-      method: "PATCH",
-    })
-
-    const data = (await response.json()) as {
-      commit?: {
-        content?: {
-          sha: string
-        }
+    try {
+      const response = await fetch("/api/repository-file", {
+        body: JSON.stringify({
+          branch,
+          content,
+          message: commitMessage.trim(),
+          owner,
+          path,
+          repo,
+          sha: currentSha,
+        }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        method: "PATCH",
+      })
+      const data = (await response.json()) as {
+        content?: { sha: string }
+        error?: string
+        syncPending?: boolean
       }
-      error?: string
-    }
 
-    setIsSaving(false)
+      if (!response.ok || !data.content) {
+        toast.error(
+          data.error === "conflict"
+            ? "This file changed since you opened it. Your text is still here: copy it, then reload the page to see the new version."
+            : data.error === "forbidden"
+              ? "You do not have permission to edit this file."
+              : data.error === "unsupported_branch"
+                ? "Files can only be edited on the default branch."
+                : "Could not save file changes. Your text is still here."
+        )
+        return
+      }
 
-    if (!response.ok) {
-      toast.error(
-        data.error === "conflict"
-          ? "The file changed in Adrian. Reload the file and try again."
-          : data.error === "forbidden"
-            ? "You do not have permission to edit this file."
-            : "Could not save file changes."
+      setCurrentSha(data.content.sha)
+      toast.success(
+        data.syncPending
+          ? "File saved. Pages may show the old version for a while."
+          : "File saved to Adrian"
       )
-      return
+      setIsOpen(false)
+      router.refresh()
+    } catch {
+      toast.error(
+        "Could not confirm the save. Your text is still here: copy it before reloading the page."
+      )
+    } finally {
+      setIsSaving(false)
     }
-
-    if (data.commit?.content?.sha) {
-      setCurrentSha(data.commit.content.sha)
-    }
-
-    toast.success("File saved to Adrian")
-    setIsOpen(false)
-    router.refresh()
   }
 
   return (

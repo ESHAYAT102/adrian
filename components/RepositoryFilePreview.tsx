@@ -55,6 +55,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
+import { restoreLineEndings } from "@/lib/line-endings"
 import { cn } from "@/lib/utils"
 import { Textarea } from "./ui/textarea"
 import { handleTextareaVsCodeKeydown } from "@/lib/textarea-vscode-shortcuts"
@@ -197,7 +198,7 @@ export default function RepositoryFilePreview({
     )
   }
 
-  const targetKey = `${target.path}:${target.sha}`
+  const targetKey = `${branch}:${target.path}`
 
   return (
     <RepositoryFilePreviewContent
@@ -234,9 +235,22 @@ function RepositoryFilePreviewContent({
   const [isSaving, setIsSaving] = useState(false)
   const [editorScrollTop, setEditorScrollTop] = useState(0)
   const [content, setContent] = useState(target.text)
-  const [currentSha, setCurrentSha] = useState(target.sha)
+  // The version being edited. A page refresh must not replace it, or the text
+  // typed so far, while the editor is open.
+  const [saved, setSaved] = useState({
+    sha: target.sha,
+    sourceSha: target.sha,
+    text: target.text,
+  })
   const [commitMessage, setCommitMessage] = useState(`Update ${target.path}`)
   const [commitDescription, setCommitDescription] = useState("")
+
+  if (!isEditing && saved.sourceSha !== target.sha) {
+    setSaved({ sha: target.sha, sourceSha: target.sha, text: target.text })
+    setContent(target.text)
+    setCommitMessage(`Update ${target.path}`)
+    setCommitDescription("")
+  }
 
   const handleCopy = async () => {
     if (!target) return
@@ -306,7 +320,11 @@ function RepositoryFilePreviewContent({
     () => (target ? getLanguageFromPath(target.path) : "text"),
     [target]
   )
-  const isDirty = Boolean(target && content !== target.text)
+  const editedText = useMemo(
+    () => restoreLineEndings(saved.text, content),
+    [content, saved.text]
+  )
+  const isDirty = Boolean(target && editedText !== saved.text)
   const lineCount = useMemo(
     () => Math.max(1, content.split("\n").length),
     [content]
@@ -346,7 +364,7 @@ function RepositoryFilePreviewContent({
 
   const handleCancelEditing = () => {
     if (!target) return
-    setContent(target.text)
+    setContent(saved.text)
     setCommitMessage(`Update ${target.path}`)
     setCommitDescription("")
     setIsEditing(false)
@@ -380,52 +398,61 @@ function RepositoryFilePreviewContent({
       ? `${commitMessage.trim()}\n\n${commitDescription.trim()}`
       : commitMessage.trim()
 
-    const response = await fetch("/api/repository-file", {
-      body: JSON.stringify({
-        branch,
-        content,
-        message: fullMessage,
-        owner,
-        path: target.path,
-        repo,
-        sha: currentSha,
-      }),
-      headers: {
-        "Content-Type": "application/json",
-      },
-      method: "PATCH",
-    })
-
-    const data = (await response.json()) as {
-      commit?: {
-        content?: {
-          sha: string
-        }
+    try {
+      const response = await fetch("/api/repository-file", {
+        body: JSON.stringify({
+          branch,
+          content: editedText,
+          message: fullMessage,
+          owner,
+          path: target.path,
+          repo,
+          sha: saved.sha,
+        }),
+        headers: {
+          "Content-Type": "application/json",
+        },
+        method: "PATCH",
+      })
+      const data = (await response.json()) as {
+        content?: { sha: string }
+        error?: string
+        syncPending?: boolean
       }
-      error?: string
-    }
 
-    setIsSaving(false)
+      if (!response.ok || !data.content) {
+        toast.error(
+          data.error === "conflict"
+            ? "This file changed since you opened it. Your text is still here: copy it, then reload the page to see the new version."
+            : data.error === "forbidden"
+              ? "You do not have permission to edit this file."
+              : data.error === "unsupported_branch"
+                ? "Files can only be edited on the default branch."
+                : data.error === "not_text"
+                  ? "This file is not UTF-8 text, so it cannot be edited here."
+                  : "Could not save file changes. Your text is still here."
+        )
+        return
+      }
 
-    if (!response.ok) {
-      toast.error(
-        data.error === "conflict"
-          ? "The file changed in Adrian. Reload the file and try again."
-          : data.error === "forbidden"
-            ? "You do not have permission to edit this file."
-            : "Could not save file changes."
+      setSaved({ ...saved, sha: data.content.sha, text: editedText })
+      // Editing may have been cancelled while the save was running.
+      setContent(editedText)
+      toast.success(
+        data.syncPending
+          ? "File saved. Pages may show the old version for a while."
+          : "File saved to Adrian"
       )
-      return
+      setIsEditing(false)
+      setIsCommitDialogOpen(false)
+      router.refresh()
+    } catch {
+      toast.error(
+        "Could not confirm the save. Your text is still here: copy it before reloading the page."
+      )
+    } finally {
+      setIsSaving(false)
     }
-
-    if (data.commit?.content?.sha) {
-      setCurrentSha(data.commit.content.sha)
-    }
-
-    toast.success("File saved to Adrian")
-    setIsEditing(false)
-    setIsCommitDialogOpen(false)
-    router.refresh()
   }
 
   const handleCommitSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -445,14 +472,17 @@ function RepositoryFilePreviewContent({
           owner,
           path: target.path,
           repo,
-          sha: currentSha,
+          sha: saved.sha,
         }),
         headers: {
           "Content-Type": "application/json",
         },
         method: "DELETE",
       })
-      const data = (await response.json()) as { error?: string }
+      const data = (await response.json()) as {
+        error?: string
+        syncPending?: boolean
+      }
       if (!response.ok) {
         toast.error(
           data.error === "conflict"
@@ -465,7 +495,11 @@ function RepositoryFilePreviewContent({
         )
         return
       }
-      toast.success("File deleted")
+      toast.success(
+        data.syncPending
+          ? "File deleted. Pages may still show it for a while."
+          : "File deleted"
+      )
       setIsDeleteDialogOpen(false)
       router.push(`/${owner}/${repo}?branch=${encodeURIComponent(branch)}`)
       router.refresh()
@@ -767,6 +801,7 @@ function RepositoryFilePreviewContent({
                 spellCheck={false}
                 wrap="off"
                 value={content}
+                readOnly={isSaving}
                 onChange={(event) => setContent(event.target.value)}
                 onKeyDown={handleTextareaVsCodeKeydown}
                 onScroll={handleEditorScroll}
