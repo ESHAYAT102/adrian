@@ -24,18 +24,27 @@ function getContentType(path: string) {
   return "application/octet-stream"
 }
 
-function parseRoute(params: { path: string[]; repo: string; username: string }) {
+function parseRoute(request: Request, params: { path: string[]; repo: string; username: string }) {
   const { path, repo, username } = params
-  if (!repo.endsWith(".git")) return null
+  if (!repo.endsWith(".git")) return notFound()
 
   const repositoryName = repo.replace(/\.git$/, "")
   const repository = getLocalRepository(username, repositoryName)
-  if (!repository) return null
+  // Git sends credentials only after a challenge. Missing repositories get the
+  // same one, so that it does not reveal which private repositories exist.
+  if ((!repository || repository.private) && !authenticateGitRequest(request, username)) {
+    return basicAuthChallenge()
+  }
+  if (!repository) return notFound()
 
   const relativePath = normalize(path.join("/"))
-  if (relativePath.startsWith("..") || relativePath.includes("/.")) return null
+  if (relativePath.startsWith("..") || relativePath.includes("/.")) return notFound()
 
   return { relativePath, repository, repositoryName, repo, username }
+}
+
+function notFound() {
+  return new NextResponse("Not found", { status: 404 })
 }
 
 export function basicAuthChallenge() {
@@ -166,8 +175,8 @@ export async function GET(
   request: Request,
   { params }: { params: Promise<{ path: string[]; repo: string; username: string }> }
 ) {
-  const parsed = parseRoute(await params)
-  if (!parsed) return new NextResponse("Not found", { status: 404 })
+  const parsed = parseRoute(request, await params)
+  if (parsed instanceof NextResponse) return parsed
 
   const { relativePath, repository, repo, username } = parsed
 
@@ -204,8 +213,8 @@ export async function POST(
   request: Request,
   { params }: { params: Promise<{ path: string[]; repo: string; username: string }> }
 ) {
-  const parsed = parseRoute(await params)
-  if (!parsed) return new NextResponse("Not found", { status: 404 })
+  const parsed = parseRoute(request, await params)
+  if (parsed instanceof NextResponse) return parsed
 
   const { relativePath, repo, repository, repositoryName, username } = parsed
   if (!isSmartRpcPath(relativePath)) return new NextResponse("Not found", { status: 404 })

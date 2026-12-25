@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 
 import { createGitHubRepositoryRelease } from "@/lib/github"
 import { readLocalReleaseAsset } from "@/lib/local-git"
+import { getVisibleRepository, USER_CONTENT_HEADERS } from "@/lib/repository-access"
 import { getSessionUser } from "@/lib/session"
 
 export const runtime = "nodejs"
@@ -17,14 +18,17 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "validation_failed" }, { status: 422 })
   }
 
-  const asset = readLocalReleaseAsset(owner, repo, tag, name)
+  const asset = getVisibleRepository(owner, repo, await getSessionUser())
+    ? readLocalReleaseAsset(owner, repo, tag, name)
+    : null
   if (!asset) {
     return NextResponse.json({ error: "not_found" }, { status: 404 })
   }
 
   return new NextResponse(asset.content, {
     headers: {
-      "Content-Disposition": `attachment; filename="${asset.name.replace(/"/g, "")}"`,
+      ...USER_CONTENT_HEADERS,
+      "Content-Disposition": `attachment; filename="${asset.name.replace(/[^ -~]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(asset.name)}`,
       "Content-Length": String(asset.size),
       "Content-Type": asset.contentType,
     },

@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import {
@@ -65,9 +65,15 @@ export function listLocalUsers() {
   return readUserRecords().map(publicUser)
 }
 
-export function getLocalUserByUsername(username: string) {
+// The username becomes a file path, so stored entries are checked as well.
+function findUserRecord(username: string) {
   const normalized = normalizeOwner(username)
-  const user = readUserRecords().find((item) => item.username === normalized)
+  if (!validateUsername(normalized).ok) return undefined
+  return readUserRecords().find((item) => item.username === normalized)
+}
+
+export function getLocalUserByUsername(username: string) {
+  const user = findUserRecord(username)
   return user ? publicUser(user) : null
 }
 
@@ -105,8 +111,7 @@ export function createLocalUser({
 }
 
 export function verifyLocalUserPassword(username: string, password: string) {
-  const normalized = normalizeOwner(username)
-  const user = readUserRecords().find((item) => item.username === normalized)
+  const user = findUserRecord(username)
   if (!user) return null
   if (!verifyPassword(password, user.salt, user.passwordHash)) return null
   return publicUser(user)
@@ -193,6 +198,14 @@ export function deleteLocalUser(username: string) {
 
   for (const repo of listRepositoriesForOwner(normalized)) {
     deleteLocalRepository(repo.owner, repo.name)
+  }
+
+  // The next user with this name must not get the previous one's files.
+  if (validateUsername(normalized).ok) {
+    rmSync(join(getDataDir(), "notifications", normalized), { force: true, recursive: true })
+    for (const extension of ["json", "gif", "jpg", "png", "webp"]) {
+      rmSync(join(getDataDir(), "avatars", `${normalized}.${extension}`), { force: true })
+    }
   }
 
   writeUserRecords(nextUsers)

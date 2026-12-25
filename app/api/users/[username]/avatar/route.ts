@@ -3,7 +3,7 @@ import { join } from "node:path"
 
 import { NextRequest, NextResponse } from "next/server"
 
-import { getDataDir, normalizeOwner } from "@/lib/local-git"
+import { getDataDir, normalizeOwner, validateUsername } from "@/lib/local-git"
 
 type AvatarMetadata = {
   contentType: string
@@ -31,7 +31,8 @@ export async function GET(
   const avatarsDir = join(getDataDir(), "avatars")
   const metadataPath = join(avatarsDir, `${normalized}.json`)
 
-  if (!existsSync(metadataPath)) {
+  // The name becomes a file path, so refuse anything that is not a username.
+  if (!validateUsername(normalized).ok || !existsSync(metadataPath)) {
     return new NextResponse("Not found", { status: 404, headers: corsHeaders })
   }
 
@@ -47,6 +48,7 @@ export async function GET(
       ...corsHeaders,
       "Cache-Control": "public, max-age=31536000, immutable",
       "Content-Type": metadata.contentType,
+      "X-Content-Type-Options": "nosniff",
     },
   })
 }

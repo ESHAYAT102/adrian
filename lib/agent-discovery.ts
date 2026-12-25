@@ -11,8 +11,10 @@ export const SITE_DESCRIPTION =
   "Adrian is the Xenon experience rebuilt on its own self-hosted Git server: a keyboard-first workspace for browsing local profiles, repositories, files, README content, and commits."
 
 const MARKDOWN_HEADERS = {
-  "Cache-Control": "public, max-age=300, s-maxage=300",
+  // A repository can become private at any time.
+  "Cache-Control": "private, no-store",
   "Content-Type": "text/markdown; charset=utf-8",
+  "X-Content-Type-Options": "nosniff",
   Vary: "Accept",
 }
 

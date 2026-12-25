@@ -5,12 +5,12 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, extname, join, normalize } from "node:path"
+import { basename, dirname, extname, join, normalize } from "node:path"
 
 export type LocalRepositoryMetadata = {
   archived?: boolean
@@ -101,6 +101,16 @@ function refExists(cwd: string, ref: string) {
       stdio: ["ignore", "pipe", "ignore"],
     })
     return true
+  } catch {
+    return false
+  }
+}
+
+// Accepts the exact name of a branch only, not other revision syntax.
+function branchExists(cwd: string, branch: string) {
+  try {
+    execFileSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd, stdio: "ignore" })
+    return !branch.startsWith("-")
   } catch {
     return false
   }
@@ -235,8 +245,18 @@ function toHandle(metadata: LocalRepositoryMetadata): LocalRepositoryHandle {
   }
 }
 
+// Owner and name become file paths, so stored entries are checked as well.
+function hasSafeNames({ name, owner }: LocalRepositoryMetadata) {
+  return (
+    typeof name === "string" &&
+    typeof owner === "string" &&
+    validateUsername(owner).ok &&
+    validateRepositoryName(name).ok
+  )
+}
+
 export function listLocalRepositories() {
-  return readMetadata().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  return readMetadata().filter(hasSafeNames).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 
 export function listRepositoriesForOwner(owner: string) {
@@ -268,7 +288,9 @@ export function unstarLocalRepositoryForUser(owner: string, name: string, userna
 export function getLocalRepository(owner: string, name: string) {
   const normalizedOwner = normalizeOwner(owner)
   const normalized = normalizeRepositoryName(name)
-  const metadata = readMetadata().find((repo) => repo.owner === normalizedOwner && repo.name === normalized)
+  const metadata = readMetadata().find(
+    (repo) => repo.owner === normalizedOwner && repo.name === normalized && hasSafeNames(repo)
+  )
   return metadata ? toHandle(metadata) : null
 }
 
@@ -283,6 +305,36 @@ function updateRepoMetadata(owner: string, name: string, updater: (repo: LocalRe
   }))
   if (!updated) throw new Error("Repository not found")
   return toHandle(updated)
+}
+
+export class InvalidRepositoryInputError extends Error {}
+
+// Files without an entry can belong to another repository, for example one
+// renamed by an older version. A new repository must not take them over.
+function assertRepositoryNameIsFree(owner: string, name: string) {
+  const { barePath, workTreePath } = getRepositoryPaths(owner, name)
+  if (getLocalRepository(owner, name) || existsSync(barePath) || existsSync(workTreePath)) {
+    throw new InvalidRepositoryInputError("A repository with this name already exists")
+  }
+}
+
+// A failed setup must not leave files that keep the name in use.
+function setUpRepositoryFiles(owner: string, name: string, setUp: () => void) {
+  // Older versions kept the releases of deleted repositories.
+  removeRepositoryFiles(owner, name)
+  try {
+    setUp()
+  } catch (error) {
+    removeRepositoryFiles(owner, name)
+    throw error
+  }
+}
+
+function removeRepositoryFiles(owner: string, name: string) {
+  const { barePath, workTreePath } = getRepositoryPaths(owner, name)
+  for (const path of [workTreePath, barePath, getRepositoryReleaseDir(owner, name)]) {
+    rmSync(path, { force: true, recursive: true })
+  }
 }
 
 export function createLocalRepository({
@@ -303,30 +355,32 @@ export function createLocalRepository({
   const normalizedOwner = normalizeOwner(owner)
   const normalized = normalizeRepositoryName(name)
   const ownerValidation = validateUsername(normalizedOwner)
-  if (!ownerValidation.ok) throw new Error(ownerValidation.error)
+  if (!ownerValidation.ok) throw new InvalidRepositoryInputError(ownerValidation.error)
   const validation = validateRepositoryName(normalized)
-  if (!validation.ok) throw new Error(validation.error)
-  if (getLocalRepository(normalizedOwner, normalized)) throw new Error("Repository already exists")
+  if (!validation.ok) throw new InvalidRepositoryInputError(validation.error)
+  assertRepositoryNameIsFree(normalizedOwner, normalized)
 
   ensureLocalGitStorage()
   const now = new Date().toISOString()
   const paths = getRepositoryPaths(normalizedOwner, normalized)
-  mkdirSync(paths.workTreePath, { recursive: true })
-  mkdirSync(paths.barePath, { recursive: true })
+  setUpRepositoryFiles(normalizedOwner, normalized, () => {
+    mkdirSync(paths.workTreePath, { recursive: true })
+    mkdirSync(paths.barePath, { recursive: true })
 
-  runGit(["init", "-b", DEFAULT_BRANCH], paths.workTreePath)
-  runGit(["config", "user.name", GIT_AUTHOR], paths.workTreePath)
-  runGit(["config", "user.email", GIT_EMAIL], paths.workTreePath)
-  runGit(["init", "--bare", "-b", DEFAULT_BRANCH], paths.barePath)
-  runGit(["config", "http.receivepack", "true"], paths.barePath)
-  runGit(["remote", "add", "origin", paths.barePath], paths.workTreePath)
-  if (autoInit) {
-    writeFileSync(join(paths.workTreePath, "README.md"), `# ${normalized}\n\n${description || "An Adrian repository."}\n`)
-    runGit(["add", "README.md"], paths.workTreePath)
-    runGit(["commit", "-m", "Initial commit"], paths.workTreePath)
-    runGit(["push", "-u", "origin", DEFAULT_BRANCH], paths.workTreePath)
-  }
-  runGit(["update-server-info"], paths.barePath)
+    runGit(["init", "-b", DEFAULT_BRANCH], paths.workTreePath)
+    runGit(["config", "user.name", GIT_AUTHOR], paths.workTreePath)
+    runGit(["config", "user.email", GIT_EMAIL], paths.workTreePath)
+    runGit(["init", "--bare", "-b", DEFAULT_BRANCH], paths.barePath)
+    runGit(["config", "http.receivepack", "true"], paths.barePath)
+    runGit(["remote", "add", "origin", paths.barePath], paths.workTreePath)
+    if (autoInit) {
+      writeFileSync(join(paths.workTreePath, "README.md"), `# ${normalized}\n\n${description || "An Adrian repository."}\n`)
+      runGit(["add", "README.md"], paths.workTreePath)
+      runGit(["commit", "-m", "Initial commit"], paths.workTreePath)
+      runGit(["push", "-u", "origin", DEFAULT_BRANCH], paths.workTreePath)
+    }
+    runGit(["update-server-info"], paths.barePath)
+  })
 
   const metadata: LocalRepositoryMetadata = {
     archived: false,
@@ -347,14 +401,53 @@ export function createLocalRepository({
   return toHandle(metadata)
 }
 
+// Moves the files of a repository to its new name.
+function renameRepositoryFiles(repo: LocalRepositoryHandle, newName: string) {
+  const validation = validateRepositoryName(newName)
+  if (!validation.ok) throw new InvalidRepositoryInputError(validation.error)
+  // Older versions renamed the entry only. Renaming it back finds its files.
+  if (!existsSync(repo.barePath) && !getLocalRepository(repo.owner, newName)) return
+  assertRepositoryNameIsFree(repo.owner, newName)
+
+  const target = getRepositoryPaths(repo.owner, newName)
+  const releaseDir = getRepositoryReleaseDir(repo.owner, newName)
+  rmSync(releaseDir, { force: true, recursive: true })
+  const moved: Array<[string, string]> = []
+  try {
+    for (const [from, to] of [
+      [repo.barePath, target.barePath],
+      [repo.workTreePath, target.workTreePath],
+      [getRepositoryReleaseDir(repo.owner, repo.name), releaseDir],
+    ]) {
+      if (!existsSync(from)) continue
+      mkdirSync(dirname(to), { recursive: true })
+      renameSync(from, to)
+      moved.push([from, to])
+    }
+    runGit(["remote", "set-url", "origin", target.barePath], target.workTreePath)
+    updateReleaseNames(repo.owner, newName)
+  } catch (error) {
+    for (const [from, to] of moved.reverse()) renameSync(to, from)
+    throw error
+  }
+}
+
 export function updateLocalRepositoryMetadata(owner: string, name: string, input: Partial<LocalRepositoryMetadata> & { default_branch?: string | null }) {
+  const current = getLocalRepository(owner, name)
+  if (!current) throw new Error("Repository not found")
+  const defaultBranch = input.default_branch ?? input.defaultBranch ?? current.defaultBranch
+  if (defaultBranch !== current.defaultBranch && !branchExists(current.barePath, defaultBranch)) {
+    throw new InvalidRepositoryInputError("The default branch does not exist")
+  }
+  const newName = input.name ? normalizeRepositoryName(input.name) : current.name
+  if (newName !== current.name) renameRepositoryFiles(current, newName)
   return updateRepoMetadata(owner, name, (repo) => ({
     ...repo,
     archived: input.archived ?? repo.archived,
-    defaultBranch: input.default_branch ?? input.defaultBranch ?? repo.defaultBranch,
+    defaultBranch,
     description: input.description ?? repo.description,
     homepage: input.homepage ?? repo.homepage ?? null,
-    name: input.name ? normalizeRepositoryName(input.name) : repo.name,
+    name: newName,
     private: input.private ?? repo.private,
     updatedAt: new Date().toISOString(),
   }))
@@ -371,29 +464,35 @@ export function forkLocalRepository(
 
   const normalizedNewOwner = normalizeOwner(newOwner)
   const normalizedNewName = normalizeRepositoryName(newName)
-
-  if (getLocalRepository(normalizedNewOwner, normalizedNewName)) {
-    throw new Error("A repository with this name already exists")
+  const validation = validateRepositoryName(normalizedNewName)
+  if (!validation.ok) throw new Error(validation.error)
+  const ownerValidation = validateUsername(normalizedNewOwner)
+  if (!ownerValidation.ok) throw new Error(ownerValidation.error)
+  assertRepositoryNameIsFree(normalizedNewOwner, normalizedNewName)
+  if (!branchExists(source.barePath, source.defaultBranch)) {
+    throw new Error("This repository has no commits to fork")
   }
 
   ensureLocalGitStorage()
   const now = new Date().toISOString()
   const paths = getRepositoryPaths(normalizedNewOwner, normalizedNewName)
-  mkdirSync(paths.workTreePath, { recursive: true })
-  mkdirSync(paths.barePath, { recursive: true })
+  setUpRepositoryFiles(normalizedNewOwner, normalizedNewName, () => {
+    mkdirSync(paths.workTreePath, { recursive: true })
+    mkdirSync(paths.barePath, { recursive: true })
 
-  runGit(["init", "-b", source.defaultBranch], paths.workTreePath)
-  runGit(["config", "user.name", GIT_AUTHOR], paths.workTreePath)
-  runGit(["config", "user.email", GIT_EMAIL], paths.workTreePath)
-  runGit(["init", "--bare", "-b", source.defaultBranch], paths.barePath)
-  runGit(["config", "http.receivepack", "true"], paths.barePath)
-  runGit(["remote", "add", "origin", paths.barePath], paths.workTreePath)
-  runGit(["remote", "add", "upstream", source.barePath], paths.workTreePath)
-  runGit(["fetch", "upstream"], paths.workTreePath)
-  runGit(["checkout", source.defaultBranch], paths.workTreePath)
-  runGit(["push", "-u", "origin", `${source.defaultBranch}:${source.defaultBranch}`], paths.workTreePath)
-  runGit(["remote", "remove", "upstream"], paths.workTreePath)
-  runGit(["update-server-info"], paths.barePath)
+    runGit(["init", "-b", source.defaultBranch], paths.workTreePath)
+    runGit(["config", "user.name", GIT_AUTHOR], paths.workTreePath)
+    runGit(["config", "user.email", GIT_EMAIL], paths.workTreePath)
+    runGit(["init", "--bare", "-b", source.defaultBranch], paths.barePath)
+    runGit(["config", "http.receivepack", "true"], paths.barePath)
+    runGit(["remote", "add", "origin", paths.barePath], paths.workTreePath)
+    runGit(["remote", "add", "upstream", source.barePath], paths.workTreePath)
+    runGit(["fetch", "upstream"], paths.workTreePath)
+    runGit(["checkout", source.defaultBranch], paths.workTreePath)
+    runGit(["push", "-u", "origin", `${source.defaultBranch}:${source.defaultBranch}`], paths.workTreePath)
+    runGit(["remote", "remove", "upstream"], paths.workTreePath)
+    runGit(["update-server-info"], paths.barePath)
+  })
 
   const metadata: LocalRepositoryMetadata = {
     archived: false,
@@ -430,8 +529,7 @@ export function listForkedRepositories(owner: string, name: string) {
 export function deleteLocalRepository(owner: string, name: string) {
   const repo = getLocalRepository(owner, name)
   if (!repo) throw new Error("Repository not found")
-  rmSync(repo.workTreePath, { force: true, recursive: true })
-  rmSync(repo.barePath, { force: true, recursive: true })
+  removeRepositoryFiles(repo.owner, repo.name)
   writeMetadata(readMetadata().filter((item) => !(item.owner === repo.owner && item.name === repo.name)))
 }
 
@@ -635,6 +733,25 @@ export function getRepositoryFileText(owner: string, name: string, path: string,
   }
 }
 
+// Reads a regular file from the object database. Symlinks and submodules are
+// refused, and nothing outside the repository can be reached.
+export function readRepositoryBlob(owner: string, name: string, path: string, branch?: string) {
+  const repo = getLocalRepository(owner, name)
+  if (!repo) return null
+  const cwd = repo.barePath
+  const ref = branch || repo.defaultBranch
+  if (!refExists(cwd, ref)) return null
+  try {
+    const commit = runGit(["rev-parse", "--verify", `${ref}^{commit}`], cwd)
+    const entry = runGit(["--literal-pathspecs", "ls-tree", "-z", commit, "--", path], cwd)
+    const [mode, , sha] = entry.split("\t")[0].split(" ")
+    if (mode !== "100644" && mode !== "100755") return null
+    return execFileSync("git", ["cat-file", "blob", sha], { cwd, maxBuffer: Infinity })
+  } catch {
+    return null
+  }
+}
+
 export function getRepositoryReadme(owner: string, name: string, branch?: string) {
   for (const path of ["README.md", "readme.md", "README"]) {
     const file = getRepositoryFileText(owner, name, path, branch)
@@ -678,12 +795,18 @@ export function getRepositoryLanguages(owner: string, name: string) {
   const repo = getLocalRepository(owner, name)
   if (!repo) return {}
   const languages: Record<string, number> = {}
-  for (const file of getRepositoryFiles(owner, name)) {
-    const language = LANGUAGE_BY_EXT[extname(file).toLowerCase()]
-    if (!language) continue
-    const absolutePath = join(repo.workTreePath, file)
-    const size = existsSync(absolutePath) && statSync(absolutePath).isFile() ? statSync(absolutePath).size : 0
-    languages[language] = (languages[language] ?? 0) + size
+  if (!refExists(repo.workTreePath, repo.defaultBranch)) return languages
+  try {
+    const entries = gitOutput(["ls-tree", "-rlz", repo.defaultBranch], repo.workTreePath)
+    for (const entry of entries.split("\0").filter(Boolean)) {
+      const separator = entry.indexOf("\t")
+      const [mode, , , size] = entry.slice(0, separator).split(/ +/)
+      const language = LANGUAGE_BY_EXT[extname(entry.slice(separator + 1)).toLowerCase()]
+      if (!language || !mode.startsWith("100")) continue
+      languages[language] = (languages[language] ?? 0) + Number(size)
+    }
+  } catch {
+    return {}
   }
   return languages
 }
@@ -698,6 +821,24 @@ function writeRepositoryReleases(owner: string, name: string, releases: LocalRep
   const dir = getRepositoryReleaseDir(owner, name)
   mkdirSync(dir, { recursive: true })
   writeFileSync(getRepositoryReleasesPath(owner, name), `${JSON.stringify(releases, null, 2)}\n`)
+}
+
+function buildReleaseAssetUrl(owner: string, repo: string, tag: string, name: string) {
+  return `/api/repository-releases/assets?owner=${encodeURIComponent(owner)}&repo=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}&name=${encodeURIComponent(name)}`
+}
+
+// Releases store the repository name and links that contain it.
+function updateReleaseNames(owner: string, name: string) {
+  const releases = readRepositoryReleases(owner, name)
+  if (releases.length === 0) return
+  writeRepositoryReleases(owner, name, releases.map((release) => ({
+    ...release,
+    assets: release.assets.map((asset) => ({
+      ...asset,
+      downloadUrl: buildReleaseAssetUrl(owner, name, release.tagName, asset.name),
+    })),
+    repo: name,
+  })))
 }
 
 export function listRepositoryReleases(owner: string, name: string) {
@@ -723,6 +864,8 @@ export function createLocalRepositoryRelease({
   if (!repository) throw new Error("Repository not found")
   const normalizedTag = tagName.trim()
   if (!normalizedTag) throw new Error("Tag is required")
+  // The tag names a directory.
+  if (/^\.+$/.test(normalizedTag)) throw new Error("Tag is not valid")
 
   const releaseDir = getRepositoryReleaseDir(owner, repo)
   const assetDir = join(releaseDir, "assets", normalizedTag.replace(/[^A-Za-z0-9._-]/g, "-"))
@@ -735,7 +878,7 @@ export function createLocalRepositoryRelease({
     writeFileSync(join(assetDir, safeName), content)
     return {
       contentType: asset.contentType || "application/octet-stream",
-      downloadUrl: `/api/repository-releases/assets?owner=${encodeURIComponent(normalizeOwner(owner))}&repo=${encodeURIComponent(normalizeRepositoryName(repo))}&tag=${encodeURIComponent(normalizedTag)}&name=${encodeURIComponent(safeName)}`,
+      downloadUrl: buildReleaseAssetUrl(repository.owner, repository.name, normalizedTag, safeName),
       name: safeName,
       size: content.length,
     }

@@ -4,13 +4,13 @@ import {
   createHash,
   randomBytes,
 } from "node:crypto"
-import { existsSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
 
 import { cookies } from "next/headers"
 
 import { getAdminUsername } from "@/lib/admin-store"
 import { isAdminUser } from "@/lib/admin"
+import { validateUsername } from "@/lib/local-git"
+import { getSessionSecret } from "@/lib/session-secret"
 
 export type SessionUser = {
   accessToken: string
@@ -37,71 +37,6 @@ const OAUTH_STATE_MAX_AGE = 60 * 10
 const SESSION_COOKIE_VERSION = "v2"
 const SESSION_IV_BYTES = 12
 const SESSION_AUTH_TAG_BYTES = 16
-
-function getEnvFilePath() {
-  return join(process.cwd(), ".env")
-}
-
-function readSecretFromEnvFile() {
-  const envPath = getEnvFilePath()
-  if (!existsSync(envPath)) return null
-
-  const content = readFileSync(envPath, "utf8")
-  for (const line of content.split("\n")) {
-    const trimmed = line.trim()
-    if (trimmed.startsWith("ADRIAN_SESSION_SECRET=")) {
-      const value = trimmed.slice("ADRIAN_SESSION_SECRET=".length).replace(/^["']|["']$/g, "")
-      if (value) return value
-    }
-  }
-  return null
-}
-
-function writeSecretToEnvFile(secret: string) {
-  if (process.env.NODE_ENV === "test") return
-  const envPath = getEnvFilePath()
-  const line = `ADRIAN_SESSION_SECRET=${secret}\n`
-
-  if (!existsSync(envPath)) {
-    writeFileSync(envPath, line)
-    return
-  }
-
-  const content = readFileSync(envPath, "utf8")
-  const lines = content.split("\n")
-  let replaced = false
-
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim().startsWith("ADRIAN_SESSION_SECRET=")) {
-      lines[i] = line.trim()
-      replaced = true
-      break
-    }
-  }
-
-  if (!replaced) {
-    lines.push(line.trim())
-  }
-
-  writeFileSync(envPath, lines.join("\n") + "\n")
-}
-
-function getSessionSecret() {
-  if (process.env.ADRIAN_SESSION_SECRET) {
-    return process.env.ADRIAN_SESSION_SECRET
-  }
-
-  const fromFile = readSecretFromEnvFile()
-  if (fromFile) {
-    process.env.ADRIAN_SESSION_SECRET = fromFile
-    return fromFile
-  }
-
-  const generated = randomBytes(32).toString("hex")
-  process.env.ADRIAN_SESSION_SECRET = generated
-  writeSecretToEnvFile(generated)
-  return generated
-}
 
 function getSessionEncryptionKey() {
   return createHash("sha256").update(getSessionSecret()).digest()
@@ -176,7 +111,8 @@ export function decodeSessionCookie(cookieValue?: string | null) {
   if (!cookieValue) return null
 
   try {
-    return decryptSessionPayload(cookieValue)?.user ?? null
+    const user = decryptSessionPayload(cookieValue)?.user
+    return user && validateUsername(user.login).ok ? user : null
   } catch {
     return null
   }
