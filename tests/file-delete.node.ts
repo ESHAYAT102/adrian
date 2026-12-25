@@ -23,7 +23,7 @@ test("deletion rejects a stale view and publishes a real commit for the current 
     assert.ok(before)
 
     writeRepositoryFile({ owner, name, path: "keep.txt", content: "keep me" })
-    writeRepositoryFile({ owner, name, path: before.path, content: "new version" })
+    writeRepositoryFile({ owner, name, path: before.path, sha: before.sha, content: "new version" })
     const current = getRepositoryReadme(owner, name)
     assert.ok(current)
 

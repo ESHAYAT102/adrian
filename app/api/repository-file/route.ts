@@ -8,90 +8,42 @@ import { getSessionUser } from "@/lib/session"
 
 export const runtime = "nodejs"
 
-export async function PATCH(request: Request) {
-  const sessionUser = await getSessionUser()
+function required(value: unknown): value is string {
+  return typeof value === "string" && !value.includes("\0") && !!value.trim()
+}
 
+async function changeFile(request: Request, action: "write" | "delete") {
+  const sessionUser = await getSessionUser()
   if (!sessionUser) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 })
   }
 
-  const body = (await request.json()) as {
-    branch?: string
-    content?: string
-    message?: string
-    owner?: string
-    path?: string
-    repo?: string
-    sha?: string
-  }
-
+  const body = await request.json().catch(() => null)
+  const { owner, repo, path, branch, message, sha, content } = body ?? {}
   if (
-    !body.owner ||
-    !body.repo ||
-    !body.path ||
-    typeof body.content !== "string" ||
-    !body.message ||
-    !body.sha
+    !required(owner) ||
+    !required(repo) ||
+    !required(path) ||
+    !required(message) ||
+    (branch !== undefined && !required(branch)) ||
+    ((action === "delete" || sha !== undefined) && !required(sha)) ||
+    (action === "write" && (typeof content !== "string" || content.includes("\0")))
   ) {
     return NextResponse.json({ error: "validation_failed" }, { status: 422 })
   }
 
-  const result = await updateGitHubRepositoryFile(sessionUser, body.owner, body.repo, {
-    branch: body.branch,
-    content: body.content,
-    message: body.message,
-    path: body.path,
-    sha: body.sha,
-  })
-
-  if (!result.commit) {
-    return NextResponse.json(
-      { error: result.error ?? "request_failed" },
-      { status: result.status }
-    )
-  }
-
-  return NextResponse.json({ commit: result.commit })
+  const input = { branch, message, path, sha }
+  const result = action === "write"
+    ? await updateGitHubRepositoryFile(sessionUser, owner, repo, { ...input, content })
+    : await deleteGitHubRepositoryFile(sessionUser, owner, repo, input)
+  const { status, ...response } = result
+  return NextResponse.json(response, { status })
 }
 
-export async function DELETE(request: Request) {
-  const sessionUser = await getSessionUser()
+export function PATCH(request: Request) {
+  return changeFile(request, "write")
+}
 
-  if (!sessionUser) {
-    return NextResponse.json({ error: "unauthorized" }, { status: 401 })
-  }
-
-  const body = (await request.json()) as {
-    branch?: string
-    message?: string
-    owner?: string
-    path?: string
-    repo?: string
-    sha?: string
-  }
-
-  if (!body.owner || !body.repo || !body.path || !body.message || !body.sha) {
-    return NextResponse.json({ error: "validation_failed" }, { status: 422 })
-  }
-
-  const result = await deleteGitHubRepositoryFile(
-    sessionUser,
-    body.owner,
-    body.repo,
-    {
-      branch: body.branch,
-      message: body.message,
-      path: body.path,
-      sha: body.sha,
-    }
-  )
-
-  if (!("commit" in result)) {
-    return NextResponse.json(
-      { error: result.error ?? "request_failed" },
-      { status: result.status }
-    )
-  }
-
-  return NextResponse.json({ commit: result.commit })
+export function DELETE(request: Request) {
+  return changeFile(request, "delete")
 }
