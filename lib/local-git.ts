@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process"
 import {
   existsSync,
+  mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs"
+import { tmpdir } from "node:os"
 import { basename, dirname, extname, join, normalize } from "node:path"
 
 export type LocalRepositoryMetadata = {
@@ -64,7 +66,7 @@ const DEFAULT_BRANCH = "main"
 const GIT_AUTHOR = "Adrian"
 const GIT_EMAIL = "adrian@selfhost.local"
 
-function runGit(args: string[], cwd?: string) {
+function runGit(args: string[], cwd?: string, env?: Record<string, string>) {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
@@ -74,6 +76,7 @@ function runGit(args: string[], cwd?: string) {
       GIT_AUTHOR_NAME: GIT_AUTHOR,
       GIT_COMMITTER_EMAIL: GIT_EMAIL,
       GIT_COMMITTER_NAME: GIT_AUTHOR,
+      ...env,
     },
   }).trim()
 }
@@ -458,6 +461,54 @@ export function writeRepositoryFile({ content, message, name, owner, path }: { c
   mkdirSync(dirname(absolutePath), { recursive: true })
   writeFileSync(absolutePath, content)
   commitRepositoryChanges(owner, name, message || `Update ${safePath.join("/")}`)
+}
+
+export function deleteLocalRepositoryFile(
+  owner: string,
+  name: string,
+  input: { branch?: string; message: string; path: string; sha: string }
+) {
+  const repo = getLocalRepository(owner, name)
+  if (!repo) return { error: "not_found", status: 404 } as const
+  const branch = input.branch ?? repo.defaultBranch
+  if (branch !== repo.defaultBranch) {
+    return { error: "unsupported_branch", status: 422 } as const
+  }
+  const parts = input.path.split("/")
+  if (parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) {
+    return { error: "validation_failed", status: 422 } as const
+  }
+
+  const ref = `refs/heads/${branch}`
+  const cwd = repo.barePath
+  if (!refExists(cwd, ref)) return { error: "not_found", status: 404 } as const
+
+  const parent = runGit(["rev-parse", ref], cwd)
+  const entry = runGit(["--literal-pathspecs", "ls-tree", parent, "--", input.path], cwd)
+  const [, type, sha] = entry.split("\t")[0].split(" ")
+  if (type !== "blob") return { error: "not_found", status: 404 } as const
+  if (sha !== input.sha) return { error: "conflict", status: 409 } as const
+
+  const directory = mkdtempSync(join(tmpdir(), "adrian-delete-"))
+  try {
+    const env = { GIT_INDEX_FILE: join(directory, "index"), GIT_WORK_TREE: directory }
+    runGit(["read-tree", parent], cwd, env)
+    runGit(["update-index", "--force-remove", "--", input.path], cwd, env)
+    const tree = runGit(["write-tree"], cwd, env)
+    const commit = runGit(["commit-tree", tree, "-p", parent, "-m", input.message], cwd)
+    try {
+      runGit(["update-ref", ref, commit, parent], cwd)
+    } catch (error) {
+      if (!refExists(cwd, ref) || runGit(["rev-parse", ref], cwd) !== parent) {
+        return { error: "conflict", status: 409 } as const
+      }
+      throw error
+    }
+    syncLocalRepositoryWorkTree(owner, name)
+    return { commit: { sha: commit }, status: 200 } as const
+  } finally {
+    rmSync(directory, { force: true, recursive: true })
+  }
 }
 
 function getTreeEntries(owner: string, name: string, path = "", branch?: string) {
