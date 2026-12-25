@@ -458,7 +458,7 @@ export async function getGitHubRepositoryPageData(owner: string, repo: string, u
       htmlUrl: `/${owner}/${repo}/blob/${file.path}`,
       isImage: isImagePath(file.path),
       isMarkdown: /\.mdx?$/i.test(file.path),
-      isText: isTextPath(file.path),
+      isText: file.isText && isTextPath(file.path),
       isVideo: isVideoPath(file.path),
       name: file.name,
       path: file.path,

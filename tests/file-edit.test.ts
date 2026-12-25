@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -22,6 +22,7 @@ import {
   getRepositoryFiles,
   getRepositoryFileText,
 } from "@/lib/local-git"
+import { restoreLineEndings } from "@/lib/line-endings"
 
 const owner = "eshayat"
 const repo = "demo"
@@ -153,6 +154,61 @@ describe("editing files", () => {
     expect(git("ls-tree", "main", "run.sh")).toMatch(/^100755 /)
   })
 
+  it.each([["edit", PATCH], ["delete", DELETE]] as const)(
+    "refuses an %s when the branch moves just before the update, keeping the other commit",
+    async (_action, handler) => {
+      const { sha } = readme()
+      const other = execFileSync("git", ["commit-tree", "main^{tree}", "-p", "main", "-m", "Other"], {
+        cwd: local.barePath,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_EMAIL: "t@example.com", GIT_AUTHOR_NAME: "t",
+          GIT_COMMITTER_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t",
+        },
+      }).trim()
+      // Stand in for git, and move the branch when it is asked to update it.
+      const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim()
+      const wrapper = join(dataDir, "git")
+      const moved = join(dataDir, "moved")
+      writeFileSync(wrapper, `#!/bin/sh
+if [ "$1" = update-ref ] && [ ! -e '${moved}' ]; then
+  touch '${moved}'
+  '${realGit}' update-ref refs/heads/main ${other}
+fi
+exec '${realGit}' "$@"
+`)
+      chmodSync(wrapper, 0o755)
+      const path = process.env.PATH
+      process.env.PATH = `${dataDir}:${path}`
+      try {
+        const result = await send(handler, { content: "mine", path: "README.md", sha })
+        expect(result).toEqual({ status: 409, data: { error: "conflict" } })
+      } finally {
+        process.env.PATH = path
+      }
+      expect(existsSync(moved)).toBe(true)
+      expect(head()).toBe(other)
+      expect(readme().sha).toBe(sha)
+    }
+  )
+
+  it("refuses to edit content that is not UTF-8 text", async () => {
+    const file = join(dataDir, "latin1.txt")
+    writeFileSync(file, Buffer.from("caf\xe9\n", "latin1"))
+    const blob = git("hash-object", "-w", file)
+    git("read-tree", "main")
+    git("update-index", "--add", "--cacheinfo", "100644", blob, "latin1.txt")
+    git("update-ref", "refs/heads/main", git(
+      "-c", "user.name=t", "-c", "user.email=t@example.com",
+      "commit-tree", git("write-tree"), "-p", "main", "-m", "Latin-1"
+    ))
+    const before = head()
+    const result = await send(PATCH, { content: "caf\ufffd!", path: "latin1.txt", sha: blob })
+    expect(result).toEqual({ status: 422, data: { error: "not_text" } })
+    expect(head()).toBe(before)
+  })
+
   it("only lets the owner change files", async () => {
     session.login = "mallory"
     const before = head()
@@ -211,6 +267,32 @@ describe("work tree sync failure", () => {
   )
 })
 
+it("syncs over files left behind by an interrupted sync", async () => {
+  const { sha } = readme()
+  writeFileSync(join(local.workTreePath, "README.md"), "partial")
+  writeFileSync(join(local.workTreePath, "new.txt"), "partial")
+  const edit = await send(PATCH, { content: "saved", path: "README.md", sha })
+  expect(edit.data.syncPending).toBe(false)
+  const created = await send(PATCH, { content: "new", path: "new.txt" })
+  expect(created.data.syncPending).toBe(false)
+  expect(readFileSync(join(local.workTreePath, "new.txt"), "utf8")).toBe("new")
+})
+
+describe("restoreLineEndings", () => {
+  it.each([
+    ["a\r\nb\r\n", "a\nb\n", "a\r\nb\r\n"],
+    ["a\r\nb\r\n", "a\nx\ny\nb\n", "a\r\nx\r\ny\r\nb\r\n"],
+    ["a\r\nb\nc\r\nd", "a\nb!\nc\nd", "a\r\nb!\nc\r\nd"],
+    ["a\r\nb\nc\r\nd\n", "a\nc\nd\n", "a\r\nc\r\nd\n"],
+    ["a\r\nb\nc", "a\nb\nc\nd", "a\r\nb\nc\r\nd"],
+    ["a\rb\r", "a\nb\nc\n", "a\rb\rc\r"],
+    ["a\r\nb", "", ""],
+    ["a\nb\n", "a\n", "a\n"],
+  ])("%j edited to %j is saved as %j", (original, edited, expected) => {
+    expect(restoreLineEndings(original, edited)).toBe(expected)
+  })
+})
+
 describe("invalid requests", () => {
   it("answers 422 for null bytes and values that are not strings", async () => {
     const before = head()
@@ -237,7 +319,7 @@ describe("invalid requests", () => {
   })
 
   it("answers 422 for unsafe paths", async () => {
-    for (const path of ["../x", "a/../x", "/x", "a//b", "./x", ".git/config", "a/.GIT/x", "git~1/x"]) {
+    for (const path of ["../x", "a/../x", "/x", "a//b", "./x", ".git/config", "a/.GIT/x", "git~1/x", `a/${"é".repeat(128)}`]) {
       expect((await send(PATCH, { content: "x", path })).status, path).toBe(422)
     }
   })

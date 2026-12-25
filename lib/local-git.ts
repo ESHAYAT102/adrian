@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer"
 import { execFileSync } from "node:child_process"
 import {
   existsSync,
@@ -84,6 +85,12 @@ function gitOutput(args: string[], cwd?: string, env?: Record<string, string>, i
 
 function runGit(args: string[], cwd?: string, env?: Record<string, string>) {
   return gitOutput(args, cwd, env).trim()
+}
+
+// Other content cannot survive being shown and saved as text.
+function isTextBlob(cwd: string, sha: string) {
+  const blob = execFileSync("git", ["cat-file", "blob", sha], { cwd, maxBuffer: Infinity })
+  return isUtf8(blob) && !blob.includes(0)
 }
 
 function refExists(cwd: string, ref: string) {
@@ -451,7 +458,9 @@ export function syncLocalRepositoryWorkTree(owner: string, name: string) {
   const remoteBranch = `origin/${repo.defaultBranch}`
   if (!refExists(repo.workTreePath, remoteBranch)) return
 
-  runGit(["checkout", "-B", repo.defaultBranch, remoteBranch], repo.workTreePath)
+  // The work tree only mirrors the branch. Without -f, files left by an
+  // interrupted sync would make every later sync fail.
+  runGit(["checkout", "-f", "-B", repo.defaultBranch, remoteBranch], repo.workTreePath)
   runGit(["reset", "--hard", remoteBranch], repo.workTreePath)
   runGit(["update-server-info"], repo.barePath)
   updateRepoMetadata(owner, name, (item) => ({ ...item, updatedAt: new Date().toISOString() }))
@@ -503,6 +512,10 @@ function changeRepositoryFile(
   if (parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")) {
     return invalid
   }
+  // File systems refuse longer names, which would stop the work tree updating.
+  if (input.action === "write" && !input.sha && parts.some((part) => Buffer.byteLength(part) > 255)) {
+    return invalid
+  }
 
   const ref = `refs/heads/${branch}`
   const cwd = repo.barePath
@@ -520,6 +533,7 @@ function changeRepositoryFile(
   }
   if (input.action === "write") {
     if (mode && mode !== "100644" && mode !== "100755") return invalid
+    if (mode && !isTextBlob(cwd, sha)) return { error: "not_text", status: 422 } as const
     if (!mode && parent) {
       for (let i = 1; i < parts.length; i++) {
         const [, ancestor] = lookup(parts.slice(0, i).join("/"))
@@ -555,6 +569,7 @@ function changeRepositoryFile(
       runGit(["update-ref", ref, commit, parent], cwd)
     } catch (error) {
       if (!refExists(cwd, ref) || runGit(["rev-parse", ref], cwd) !== parent) {
+        trySyncWorkTree(owner, name)
         return conflict
       }
       throw error
@@ -614,7 +629,7 @@ export function getRepositoryFileText(owner: string, name: string, path: string,
   if (!refExists(repo.workTreePath, branch || repo.defaultBranch)) return null
   try {
     const sha = runGit(["rev-parse", `${branch || repo.defaultBranch}:${normalized}`], repo.workTreePath)
-    return { content: gitOutput(["cat-file", "blob", sha], repo.workTreePath), name: basename(normalized), path: normalized, sha }
+    return { content: gitOutput(["cat-file", "blob", sha], repo.workTreePath), isText: isTextBlob(repo.workTreePath, sha), name: basename(normalized), path: normalized, sha }
   } catch {
     return null
   }

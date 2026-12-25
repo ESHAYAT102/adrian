@@ -55,6 +55,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
+import { restoreLineEndings } from "@/lib/line-endings"
 import { cn } from "@/lib/utils"
 import { Textarea } from "./ui/textarea"
 import { handleTextareaVsCodeKeydown } from "@/lib/textarea-vscode-shortcuts"
@@ -319,7 +320,11 @@ function RepositoryFilePreviewContent({
     () => (target ? getLanguageFromPath(target.path) : "text"),
     [target]
   )
-  const isDirty = Boolean(target && content !== saved.text)
+  const editedText = useMemo(
+    () => restoreLineEndings(saved.text, content),
+    [content, saved.text]
+  )
+  const isDirty = Boolean(target && editedText !== saved.text)
   const lineCount = useMemo(
     () => Math.max(1, content.split("\n").length),
     [content]
@@ -397,7 +402,7 @@ function RepositoryFilePreviewContent({
       const response = await fetch("/api/repository-file", {
         body: JSON.stringify({
           branch,
-          content,
+          content: editedText,
           message: fullMessage,
           owner,
           path: target.path,
@@ -423,12 +428,16 @@ function RepositoryFilePreviewContent({
               ? "You do not have permission to edit this file."
               : data.error === "unsupported_branch"
                 ? "Files can only be edited on the default branch."
-                : "Could not save file changes. Your text is still here."
+                : data.error === "not_text"
+                  ? "This file is not UTF-8 text, so it cannot be edited here."
+                  : "Could not save file changes. Your text is still here."
         )
         return
       }
 
-      setSaved({ ...saved, sha: data.content.sha, text: content })
+      setSaved({ ...saved, sha: data.content.sha, text: editedText })
+      // Editing may have been cancelled while the save was running.
+      setContent(editedText)
       toast.success(
         data.syncPending
           ? "File saved. Pages may show the old version for a while."
