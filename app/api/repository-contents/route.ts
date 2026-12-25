@@ -24,5 +24,8 @@ export async function GET(request: NextRequest) {
     branch
   )
 
-  return NextResponse.json({ contents })
+  return NextResponse.json(
+    { contents },
+    { headers: { "Cache-Control": "private, no-store" } }
+  )
 }

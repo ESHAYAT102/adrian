@@ -2,6 +2,25 @@ export function encodeGitHubPath(path: string) {
   return path.split("/").filter(Boolean).map(encodeURIComponent).join("/")
 }
 
+// The path comes last so the URL still ends with the file extension, which
+// decides whether Markdown shows an image or a video.
+export function buildRepositoryMediaUrl({
+  branch,
+  owner,
+  path,
+  repo,
+}: {
+  branch?: string
+  owner: string
+  path: string
+  repo: string
+}) {
+  const query = new URLSearchParams({ owner, repo })
+  if (branch) query.set("branch", branch)
+  query.set("path", path)
+  return `/api/repository-media?${query}`
+}
+
 export function buildRequestedGitHubUrl({
   branch,
   commit,

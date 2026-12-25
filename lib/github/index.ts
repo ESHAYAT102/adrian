@@ -1,6 +1,7 @@
 import { dirname, extname } from "node:path"
 
 import type { SessionUser } from "@/lib/session"
+import { buildRepositoryMediaUrl } from "@/lib/github-urls"
 import { getAdminUsername } from "@/lib/admin-store"
 import { isAdminUser as isAdminUserPure } from "@/lib/admin"
 import { ensureLocalUserFromSession, getLocalUserByUsername, updateLocalUserProfile } from "@/lib/local-users"
@@ -10,7 +11,6 @@ import {
   createLocalRepository,
   deleteLocalRepository,
   forkLocalRepository,
-  getLocalRepository,
   getRepositoryCommits,
   getRepositoryContents,
   getRepositoryFileText,
@@ -25,8 +25,10 @@ import {
   starLocalRepositoryForUser,
   unstarLocalRepositoryForUser,
   updateLocalRepositoryMetadata,
+  validateRepositoryName,
   writeRepositoryFile,
 } from "@/lib/local-git"
+import { canViewRepository, getVisibleRepository } from "@/lib/repository-access"
 
 function isAdminUser(user?: { login?: string | null } | null) {
   const adminUsername = getAdminUsername()
@@ -263,8 +265,12 @@ function toRepository(repo: ReturnType<typeof listLocalRepositories>[number], vi
   }
 }
 
+function listVisibleRepositories(viewer?: SessionUser | null) {
+  return listLocalRepositories().filter((repo) => canViewRepository(repo, viewer))
+}
+
 function toProfile(username: string, viewer?: SessionUser | null): GitHubProfile {
-  const repos = listLocalRepositories().filter((repo) => repo.owner === username)
+  const repos = listVisibleRepositories(viewer).filter((repo) => repo.owner === username)
   const localUser = getLocalUserByUsername(username)
   return {
     avatar_url: localUser?.avatarUrl ?? (viewer?.login === username ? viewer.image : null) ?? null,
@@ -329,6 +335,11 @@ export async function createGitHubRepository(user: SessionUser, input: GitHubCre
 
 export async function updateGitHubRepositoryMetadata(user: SessionUser, owner: string, repo: string, input: GitHubRepositoryMetadataUpdateInput): Promise<RepositoryResult> {
   if (!canManageLocalRepository(user, owner)) throw new Error("Only the repository owner can update this repository")
+  // The name becomes part of file paths.
+  const name = input.name && normalizeRepositoryName(input.name)
+  if (name && name !== normalizeRepositoryName(repo) && !validateRepositoryName(name).ok) {
+    return { repository: null, error: "validation_failed", status: 422 }
+  }
   return { repository: toRepository(updateLocalRepositoryMetadata(owner, repo, input), user) }
 }
 
@@ -343,6 +354,7 @@ export async function isGitHubRepositoryStarred(user?: SessionUser | null, owner
   return isLocalRepositoryStarredByUser(owner, repo, user.login)
 }
 export async function starGitHubRepository(user: SessionUser, owner: string, repo: string): Promise<RepositoryResult> {
+  if (!getVisibleRepository(owner, repo, user)) return { repository: null, error: "not_found", status: 404 }
   const result = toRepository(starLocalRepositoryForUser(owner, repo, user.login), user)
   if (owner !== user.login) {
     const fullName = `${owner}/${repo}`
@@ -358,9 +370,11 @@ export async function starGitHubRepository(user: SessionUser, owner: string, rep
   return { repository: result, status: 200 }
 }
 export async function unstarGitHubRepository(user: SessionUser, owner: string, repo: string): Promise<RepositoryResult> {
+  if (!getVisibleRepository(owner, repo, user)) return { repository: null, error: "not_found", status: 404 }
   return { repository: toRepository(unstarLocalRepositoryForUser(owner, repo, user.login), user), status: 200 }
 }
 export async function forkGitHubRepository(_user: SessionUser, owner: string, repo: string, forkName?: string): Promise<RepositoryResult> {
+  if (!getVisibleRepository(owner, repo, _user)) return { repository: null, error: "not_found", status: 404 }
   const newName = forkName ? normalizeRepositoryName(forkName) : normalizeRepositoryName(repo)
   try {
     const forked = forkLocalRepository(owner, repo, _user.login, newName)
@@ -389,7 +403,7 @@ export async function getTrendingRepositoriesPage(_user?: SessionUser | null, op
   const page = Math.max(1, options?.page ?? 1)
   const perPage = Math.min(100, Math.max(1, options?.perPage ?? 12))
   const start = (page - 1) * perPage
-  return listLocalRepositories().slice(start, start + perPage).map((repo) => toRepository(repo, _user))
+  return listVisibleRepositories(_user).slice(start, start + perPage).map((repo) => toRepository(repo, _user))
 }
 
 export async function getTrendingRepositories(_user?: SessionUser | null) {
@@ -397,7 +411,7 @@ export async function getTrendingRepositories(_user?: SessionUser | null) {
 }
 
 export async function getAllRepositories(user?: SessionUser | null): Promise<GitHubRepository[]> {
-  return listLocalRepositories().map((repo) => toRepository(repo, user))
+  return listVisibleRepositories(user).map((repo) => toRepository(repo, user))
 }
 
 export async function getGitHubProfileSummary(username: string, user?: SessionUser | null, host?: string, proto?: string) {
@@ -405,25 +419,25 @@ export async function getGitHubProfileSummary(username: string, user?: SessionUs
 }
 
 export async function getGitHubRepositoryReadme(owner: string, repo: string, _user?: SessionUser | null, branch?: string) {
-  const readme = getRepositoryReadme(owner, repo, branch)
+  const readme = getVisibleRepository(owner, repo, _user) ? getRepositoryReadme(owner, repo, branch) : null
   return readme ? { htmlUrl: `/${owner}/${repo}/blob/${readme.path}`, markdown: readme.content, name: readme.name, path: readme.path, sha: readme.sha } : null
 }
 
 export async function getGitHubProfilePageData(username: string, user?: SessionUser | null, host?: string, proto?: string) {
   if (user) ensureLocalUserFromSession(user)
   const localUser = getLocalUserByUsername(username)
-  const repositories = listLocalRepositories().filter((repo) => repo.owner === username).map((repo) => toRepository(repo, user, host, proto))
+  const repositories = listVisibleRepositories(user).filter((repo) => repo.owner === username).map((repo) => toRepository(repo, user, host, proto))
   const exists = localUser !== null || repositories.length > 0
   return { profile: exists ? toProfile(username, user) : null, rateLimited: false, rateLimitReset: null, repositories }
 }
 
 export async function getGitHubRepository(owner: string, repo: string, user?: SessionUser | null, host?: string, proto?: string) {
-  const local = getLocalRepository(owner, repo)
+  const local = getVisibleRepository(owner, repo, user)
   return { repository: local ? toRepository(local, user, host, proto) : null, rateLimited: false }
 }
 
 export async function getGitHubRepositoryLanguages(owner: string, repo: string, _user?: SessionUser | null) {
-  return getRepositoryLanguages(owner, repo)
+  return getVisibleRepository(owner, repo, _user) ? getRepositoryLanguages(owner, repo) : {}
 }
 
 function isTextPath(path: string) {
@@ -433,7 +447,7 @@ function isImagePath(path: string) { return /\.(png|jpe?g|gif|webp|svg|ico)$/i.t
 function isVideoPath(path: string) { return /\.(mp4|webm|mov)$/i.test(path) }
 
 export async function getGitHubRepositoryPageData(owner: string, repo: string, user?: SessionUser | null, path = "", branch?: string, host?: string, proto?: string): Promise<GitHubRepositoryPageData | null> {
-  const local = getLocalRepository(owner, repo)
+  const local = getVisibleRepository(owner, repo, user)
   if (!local) return null
   const repository = toRepository(local, user, host, proto)
   const parentDir = path ? (dirname(path) === "." ? "" : dirname(path)) : path
@@ -454,7 +468,9 @@ export async function getGitHubRepositoryPageData(owner: string, repo: string, u
     contents,
     rateLimited: false,
     selectedItem: file ? {
-      downloadUrl: null,
+      downloadUrl: isImagePath(file.path) || isVideoPath(file.path)
+        ? buildRepositoryMediaUrl({ branch, owner, path: file.path, repo })
+        : null,
       htmlUrl: `/${owner}/${repo}/blob/${file.path}`,
       isImage: isImagePath(file.path),
       isMarkdown: /\.mdx?$/i.test(file.path),
@@ -472,6 +488,7 @@ export async function getGitHubRepositoryPageData(owner: string, repo: string, u
 }
 
 export async function getGitHubRepositoryContents(owner: string, repo: string, path = "", _user?: SessionUser | null, branch?: string) {
+  if (!getVisibleRepository(owner, repo, _user)) return []
   return getRepositoryContents(owner, repo, path, branch).map((item) => ({
     content: item.content,
     download_url: null,
@@ -496,11 +513,12 @@ export async function deleteGitHubRepositoryFile(user: SessionUser, owner: strin
 }
 
 export async function getGitHubRepositoryBranches(owner: string, repo: string, _user?: SessionUser | null) {
-  const local = getLocalRepository(owner, repo)
+  const local = getVisibleRepository(owner, repo, _user)
   return local ? [{ name: local.defaultBranch }] : []
 }
 
 export async function getGitHubRepositoryCommits(owner: string, repo: string, _user?: SessionUser | null, branch?: string) {
+  if (!getVisibleRepository(owner, repo, _user)) return []
   return getRepositoryCommits(owner, repo, 30, branch).map((commit) => ({
     commit: { author: { date: commit.date, name: commit.author }, committer: { date: commit.date }, message: commit.message },
     html_url: `/${owner}/${repo}/commit/${commit.sha}`,
@@ -508,9 +526,11 @@ export async function getGitHubRepositoryCommits(owner: string, repo: string, _u
   })) satisfies GitHubRepositoryCommit[]
 }
 
-export async function getGitHubRepositoryCommitCount(owner: string, repo: string, _user?: SessionUser | null, branch?: string) { return getRepositoryCommits(owner, repo, 10_000, branch).length }
+export async function getGitHubRepositoryCommitCount(owner: string, repo: string, _user?: SessionUser | null, branch?: string) {
+  return getVisibleRepository(owner, repo, _user) ? getRepositoryCommits(owner, repo, 10_000, branch).length : 0
+}
 export async function getGitHubRepositoryCommitDiff(owner: string, repo: string, sha: string, _user?: SessionUser | null): Promise<GitHubRepositoryCommitDiff> {
-  const local = getLocalRepository(owner, repo)
+  const local = getVisibleRepository(owner, repo, _user)
   if (!local) throw new Error("Repository not found")
   return { files: [], patch: "", sha }
 }
@@ -537,7 +557,7 @@ function toRelease(release: ReturnType<typeof listRepositoryReleases>[number]): 
 }
 
 export async function getGitHubRepositoryReleases(owner?: string, repo?: string, _user?: SessionUser | null): Promise<GitHubRepositoryRelease[]> {
-  if (!owner || !repo) return []
+  if (!owner || !repo || !getVisibleRepository(owner, repo, _user)) return []
   return listRepositoryReleases(owner, repo).map(toRelease)
 }
 
@@ -580,7 +600,7 @@ export async function unsubscribeFromGitHubNotification(user?: SessionUser | nul
 }
 
 export async function getGitHubActivity(username: string, user?: SessionUser | null): Promise<ProfileActivityItem[]> {
-  return listLocalRepositories()
+  return listVisibleRepositories(user)
     .filter((repo) => repo.owner === username)
     .flatMap((repo) => getRepositoryCommits(repo.owner, repo.name, 5).map((commit) => ({
       category: "Commits" as const,
@@ -596,7 +616,7 @@ export async function getGitHubActivity(username: string, user?: SessionUser | n
 
 export async function getGitHubStarredRepositories(username?: string, user?: SessionUser | null, host?: string, proto?: string): Promise<GitHubRepository[]> {
   if (!username) return []
-  return listLocalRepositories()
+  return listVisibleRepositories(user)
     .filter((repo) => repo.starredBy?.includes(username))
     .map((repo) => toRepository(repo, user, host, proto))
 }

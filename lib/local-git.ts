@@ -6,7 +6,6 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -371,6 +370,8 @@ export function forkLocalRepository(
 
   const normalizedNewOwner = normalizeOwner(newOwner)
   const normalizedNewName = normalizeRepositoryName(newName)
+  const validation = validateRepositoryName(normalizedNewName)
+  if (!validation.ok) throw new Error(validation.error)
 
   if (getLocalRepository(normalizedNewOwner, normalizedNewName)) {
     throw new Error("A repository with this name already exists")
@@ -635,6 +636,25 @@ export function getRepositoryFileText(owner: string, name: string, path: string,
   }
 }
 
+// Reads a regular file from the object database. Symlinks and submodules are
+// refused, and nothing outside the repository can be reached.
+export function readRepositoryBlob(owner: string, name: string, path: string, branch?: string) {
+  const repo = getLocalRepository(owner, name)
+  if (!repo) return null
+  const cwd = repo.barePath
+  const ref = branch || repo.defaultBranch
+  if (!refExists(cwd, ref)) return null
+  try {
+    const commit = runGit(["rev-parse", "--verify", `${ref}^{commit}`], cwd)
+    const entry = runGit(["--literal-pathspecs", "ls-tree", "-z", commit, "--", path], cwd)
+    const [mode, , sha] = entry.split("\t")[0].split(" ")
+    if (mode !== "100644" && mode !== "100755") return null
+    return execFileSync("git", ["cat-file", "blob", sha], { cwd, maxBuffer: Infinity })
+  } catch {
+    return null
+  }
+}
+
 export function getRepositoryReadme(owner: string, name: string, branch?: string) {
   for (const path of ["README.md", "readme.md", "README"]) {
     const file = getRepositoryFileText(owner, name, path, branch)
@@ -678,12 +698,18 @@ export function getRepositoryLanguages(owner: string, name: string) {
   const repo = getLocalRepository(owner, name)
   if (!repo) return {}
   const languages: Record<string, number> = {}
-  for (const file of getRepositoryFiles(owner, name)) {
-    const language = LANGUAGE_BY_EXT[extname(file).toLowerCase()]
-    if (!language) continue
-    const absolutePath = join(repo.workTreePath, file)
-    const size = existsSync(absolutePath) && statSync(absolutePath).isFile() ? statSync(absolutePath).size : 0
-    languages[language] = (languages[language] ?? 0) + size
+  if (!refExists(repo.workTreePath, repo.defaultBranch)) return languages
+  try {
+    const entries = gitOutput(["ls-tree", "-rlz", repo.defaultBranch], repo.workTreePath)
+    for (const entry of entries.split("\0").filter(Boolean)) {
+      const separator = entry.indexOf("\t")
+      const [mode, , , size] = entry.slice(0, separator).split(/ +/)
+      const language = LANGUAGE_BY_EXT[extname(entry.slice(separator + 1)).toLowerCase()]
+      if (!language || !mode.startsWith("100")) continue
+      languages[language] = (languages[language] ?? 0) + Number(size)
+    }
+  } catch {
+    return {}
   }
   return languages
 }

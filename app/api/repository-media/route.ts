@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, statSync } from "node:fs"
-import { extname, join } from "node:path"
+import { extname } from "node:path"
 import { NextResponse } from "next/server"
 
-import { getLocalRepository } from "@/lib/local-git"
+import { readRepositoryBlob } from "@/lib/local-git"
+import { getVisibleRepository, USER_CONTENT_HEADERS } from "@/lib/repository-access"
+import { getSessionUser } from "@/lib/session"
 
 export const runtime = "nodejs"
 
@@ -22,39 +23,39 @@ const CONTENT_TYPES: Record<string, string> = {
   ".webp": "image/webp",
 }
 
-function getContentType(path: string) {
-  return CONTENT_TYPES[extname(path).toLowerCase()] ?? "application/octet-stream"
-}
-
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url)
   const owner = searchParams.get("owner")?.trim()
   const repo = searchParams.get("repo")?.trim()
-  const path = searchParams.get("path")?.trim()
+  const path = searchParams.get("path")
+  const branch = searchParams.get("branch") || undefined
 
   if (!owner || !repo || !path) {
     return NextResponse.json({ error: "missing_params" }, { status: 400 })
   }
 
-  const repository = getLocalRepository(owner, repo)
-  if (!repository) {
+  if (!getVisibleRepository(owner, repo, await getSessionUser())) {
     return NextResponse.json({ error: "not_found" }, { status: 404 })
   }
 
-  const safePath = path.split("/").filter(Boolean)
-  if (safePath.length === 0 || safePath.some((part) => part === "..")) {
+  const safePath = path.split("/").filter((part) => part && part !== ".")
+  if (safePath.length === 0 || safePath.some((part) => part === ".." || part.toLowerCase() === ".git")) {
     return NextResponse.json({ error: "invalid_path" }, { status: 400 })
   }
 
-  const absolutePath = join(repository.workTreePath, ...safePath)
-  if (!existsSync(absolutePath) || !statSync(absolutePath).isFile()) {
+  const content = readRepositoryBlob(owner, repo, safePath.join("/"), branch)
+  if (!content) {
     return NextResponse.json({ error: "not_found" }, { status: 404 })
   }
 
-  return new NextResponse(readFileSync(absolutePath), {
-    headers: {
-      "Cache-Control": "no-store",
-      "Content-Type": getContentType(path),
-    },
+  const mediaType = CONTENT_TYPES[extname(path).toLowerCase()]
+  const headers = new Headers({
+    ...USER_CONTENT_HEADERS,
+    "Content-Type": mediaType ?? "application/octet-stream",
   })
+  if (!mediaType) headers.set("Content-Disposition", "attachment")
+  // Browsers cannot play a video opened on its own in a sandbox, and with
+  // nosniff a video type cannot run scripts.
+  if (mediaType?.startsWith("video/")) headers.delete("Content-Security-Policy")
+  return new NextResponse(new Uint8Array(content), { headers })
 }

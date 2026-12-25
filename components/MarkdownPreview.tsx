@@ -14,6 +14,7 @@ import { toast } from "sonner"
 import Image from "@/components/Image"
 import A from "@/components/A"
 import VideoPlayer from "@/components/VideoPlayer"
+import { buildRepositoryMediaUrl } from "@/lib/github-urls"
 
 type MarkdownPreviewProps = {
   markdown: string
@@ -76,17 +77,29 @@ function resolveMarkdownUrl(
 ) {
   if (!value || !repositoryContext) return value
   if (value.startsWith("#") || value.startsWith("mailto:")) return value
-  if (isAbsoluteUrl(value)) return value
+  if (isAbsoluteUrl(value) || value.startsWith("//")) return value
+
+  let base = value.replace(/[?#].*$/, "")
+  try {
+    base = decodeURIComponent(base)
+  } catch {
+    // Not percent-encoded, so the text is the file name.
+  }
 
   const baseDirectory = repositoryContext.filePath.includes("/")
     ? repositoryContext.filePath.split("/").slice(0, -1).join("/")
     : ""
-  const relativePath = value.startsWith("/")
-    ? value.slice(1)
-    : [baseDirectory, value].filter(Boolean).join("/")
+  const relativePath = base.startsWith("/")
+    ? base.slice(1)
+    : [baseDirectory, base].filter(Boolean).join("/")
   const normalizedPath = normalizePath(relativePath)
 
-  return `https://raw.githubusercontent.com/${repositoryContext.owner}/${repositoryContext.repo}/${repositoryContext.branch}/${normalizedPath}`
+  return buildRepositoryMediaUrl({
+    branch: repositoryContext.branch,
+    owner: repositoryContext.owner,
+    path: normalizedPath,
+    repo: repositoryContext.repo,
+  })
 }
 
 function splitHash(value: string) {
