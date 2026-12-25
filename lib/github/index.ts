@@ -11,6 +11,7 @@ import {
   createLocalRepository,
   deleteLocalRepository,
   forkLocalRepository,
+  InvalidRepositoryInputError,
   getRepositoryCommits,
   getRepositoryContents,
   getRepositoryFileText,
@@ -25,7 +26,6 @@ import {
   starLocalRepositoryForUser,
   unstarLocalRepositoryForUser,
   updateLocalRepositoryMetadata,
-  validateRepositoryName,
   writeRepositoryFile,
 } from "@/lib/local-git"
 import { canViewRepository, getVisibleRepository } from "@/lib/repository-access"
@@ -321,26 +321,29 @@ function canManageLocalRepository(user: SessionUser, owner: string) {
   return isAdminUser(user) || user.login === owner
 }
 
+function rejectInvalidInput(change: () => GitHubRepository): RepositoryResult {
+  try {
+    return { repository: change() }
+  } catch (error) {
+    if (!(error instanceof InvalidRepositoryInputError)) throw error
+    return { repository: null, error: "validation_failed", status: 422 }
+  }
+}
+
 export async function createGitHubRepository(user: SessionUser, input: GitHubCreateRepositoryInput): Promise<RepositoryResult> {
-  const repo = createLocalRepository({
+  return rejectInvalidInput(() => toRepository(createLocalRepository({
     autoInit: input.auto_init ?? false,
     description: input.description ?? null,
     homepage: input.homepage ?? null,
     name: input.name,
     owner: user.login,
     private: Boolean(input.private),
-  })
-  return { repository: toRepository(repo, user) }
+  }), user))
 }
 
 export async function updateGitHubRepositoryMetadata(user: SessionUser, owner: string, repo: string, input: GitHubRepositoryMetadataUpdateInput): Promise<RepositoryResult> {
   if (!canManageLocalRepository(user, owner)) throw new Error("Only the repository owner can update this repository")
-  // The name becomes part of file paths.
-  const name = input.name && normalizeRepositoryName(input.name)
-  if (name && name !== normalizeRepositoryName(repo) && !validateRepositoryName(name).ok) {
-    return { repository: null, error: "validation_failed", status: 422 }
-  }
-  return { repository: toRepository(updateLocalRepositoryMetadata(owner, repo, input), user) }
+  return rejectInvalidInput(() => toRepository(updateLocalRepositoryMetadata(owner, repo, input), user))
 }
 
 export async function deleteGitHubRepository(user: SessionUser, owner: string, repo: string): Promise<DeleteResult> {

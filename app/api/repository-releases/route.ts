@@ -28,7 +28,7 @@ export async function GET(request: Request) {
   return new NextResponse(asset.content, {
     headers: {
       ...USER_CONTENT_HEADERS,
-      "Content-Disposition": `attachment; filename="${asset.name.replace(/"/g, "")}"`,
+      "Content-Disposition": `attachment; filename="${asset.name.replace(/[^ -~]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(asset.name)}`,
       "Content-Length": String(asset.size),
       "Content-Type": asset.contentType,
     },
